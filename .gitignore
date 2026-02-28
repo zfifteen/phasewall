@@ -1,3 +1,15 @@
 .idea/
 *.iml
-phasewall_deliverables.tar.gz
+.DS_Store
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.benchmarks/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# Non-canonical benchmark outputs (canonical stays tracked under artifacts/benchmarks/canonical-2026-02-28)
+artifacts/benchmarks/runs/
+artifacts/benchmarks/tmp/

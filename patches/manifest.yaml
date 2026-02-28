@@ -1,0 +1,24 @@
+version: 1
+generated_on: "2026-02-28"
+
+patches:
+  - name: phasewall-cmaes
+    apply_order: 1
+    target_repo: "https://github.com/CyberAgentAILab/cmaes.git"
+    intended_base_commit: "not-recorded-in-deliverable"
+    path: patches/cmaes/phasewall-cmaes.patch
+    sha256: "c9358a0f2b9182a7c7fbfc2829578debb3b0246b3ce98eaee3c1d62e0f09837a"
+
+  - name: phasewall-optuna
+    apply_order: 2
+    target_repo: "https://github.com/optuna/optuna.git"
+    intended_base_commit: "not-recorded-in-deliverable"
+    path: patches/optuna/phasewall-optuna.patch
+    sha256: "9277b9d229516dcc0a0c9040728ee543aa7573ea610b9aef7003f170ec558cde"
+
+  - name: phasewall-all
+    apply_order: 99
+    target_repo: "bundle/composite"
+    intended_base_commit: "not-applicable-composite-patch"
+    path: patches/combined/phasewall-all.patch
+    sha256: "b2098663e87a6ae5f385ad1bfa9dab1a65119371f5670ba391fad6dbe89f9fd4"

@@ -1,0 +1,32 @@
+{
+  "artifact_set": "canonical-2026-02-28",
+  "generated_on": "2026-02-28",
+  "script_path": "vendor/upstream-snapshots/cmaes/examples/phasewall_benchmark.py",
+  "command": "python examples/phasewall_benchmark.py --output results.csv",
+  "seeds": 20,
+  "max_evals": 1000,
+  "dimensions": [10, 20],
+  "functions": [
+    "Sphere",
+    "Rosenbrock",
+    "Rastrigin",
+    "Ellipsoid"
+  ],
+  "methods": [
+    "vanilla",
+    "lr_adapt",
+    "4x_popsize",
+    "phasewall_0.4",
+    "phasewall_0.4_lr"
+  ],
+  "environment": {
+    "os": "Ubuntu (sandbox environment)",
+    "python": "3.11+",
+    "notes": "See docs/playbooks/phasewall-sandbox-playbook-v2.1.md for execution context."
+  },
+  "outputs": [
+    "results.csv",
+    "benchmark_bars.png",
+    "benchmark_ratios.png"
+  ]
+}
