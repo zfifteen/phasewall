@@ -1,0 +1,1052 @@
+diff --git a/benchmark_bars.png b/benchmark_bars.png
+new file mode 100644
+index 0000000..da6b73a
+Binary files /dev/null and b/benchmark_bars.png differ
+diff --git a/benchmark_ratios.png b/benchmark_ratios.png
+new file mode 100644
+index 0000000..4f6fa71
+Binary files /dev/null and b/benchmark_ratios.png differ
+diff --git a/cmaes/__init__.py b/cmaes/__init__.py
+index e17d2af..df767f4 100644
+--- a/cmaes/__init__.py
++++ b/cmaes/__init__.py
+@@ -1,4 +1,6 @@
+ from ._cma import CMA  # NOQA
++from ._cma import apply_phase_wall_z  # NOQA
++from ._cma import _phase_wall_r0  # NOQA
+ from ._sepcma import SepCMA  # NOQA
+ from ._warm_start import get_warm_start_mgd  # NOQA
+ from ._cmawm import CMAwM  # NOQA
+diff --git a/cmaes/_cma.py b/cmaes/_cma.py
+index 01a1194..6ce207b 100644
+--- a/cmaes/_cma.py
++++ b/cmaes/_cma.py
+@@ -6,6 +6,7 @@ import numpy as np
+ from typing import Any
+ from typing import cast
+ from typing import Optional
++from typing import Union
+ 
+ 
+ _EPS = 1e-8
+@@ -13,6 +14,57 @@ _MEAN_MAX = 1e32
+ _SIGMA_MAX = 1e32
+ 
+ 
++def apply_phase_wall_z(
++    z: np.ndarray,
++    r0: float,
++    strength: float = 0.4,
++) -> np.ndarray:
++    """Soft radial damping in whitened z-space.
++
++    Samples whose norm exceeds *r0* are pulled back toward the boundary
++    by a fraction controlled by *strength*.  The direction is preserved;
++    only the magnitude is reduced.  Returns a **copy** — the original
++    array is never mutated.
++
++    Args:
++        z:
++            Sample matrix of shape ``(pop_size, d)`` **or** a single
++            1-D vector of shape ``(d,)``.
++        r0:
++            Radius of the phase-wall boundary (typically the median of
++            the chi distribution with *d* degrees of freedom).
++        strength:
++            Damping fraction in ``[0.0, 1.0]``.  0 means no damping;
++            1 means hard projection onto the sphere of radius *r0*.
++
++    Returns:
++        Damped copy of *z* with the same shape.
++    """
++    strength = float(np.clip(strength, 0.0, 1.0))
++    z = z.copy()
++    single = z.ndim == 1
++    if single:
++        z = z[np.newaxis, :]
++    norms = np.linalg.norm(z, axis=1)
++    outside = norms > r0
++    if np.any(outside):
++        # excess-radius damping: new_norm = norm - strength * (norm - r0)
++        scale = 1.0 - strength * (1.0 - r0 / norms[outside])
++        scale = np.clip(scale, 0.0, 1.0)  # never flip direction
++        z[outside] *= scale[:, None]
++    if single:
++        z = z[0]
++    return z
++
++
++def _phase_wall_r0(d: int) -> float:
++    """Wilson-Hilferty approximation to the median of chi(d).
++
++    Accuracy: <2% at d=2, <0.2% for d>=5.
++    """
++    return float(np.sqrt(d - 2.0 / 3.0))
++
++
+ class CMA:
+     """CMA-ES stochastic optimizer class with ask-and-tell interface.
+ 
+@@ -67,6 +119,13 @@ class CMA:
+ 
+         lr_adapt:
+             Flag for learning rate adaptation (optional; default=False)
++
++        phasewall_strength:
++            Strength of soft radial damping in whitened z-space
++            (optional; default=None means disabled).  When set (e.g. 0.4),
++            :meth:`ask` returns ``(x_for_eval, x_for_tell)`` instead of
++            a single array, following the same pattern as
++            :class:`CMAwM`.  Pass ``x_for_tell`` back to :meth:`tell`.
+     """
+ 
+     def __init__(
+@@ -79,6 +138,7 @@ class CMA:
+         population_size: Optional[int] = None,
+         cov: Optional[np.ndarray] = None,
+         lr_adapt: bool = False,
++        phasewall_strength: Optional[float] = None,
+     ):
+         assert sigma > 0, "sigma must be non-zero positive value"
+ 
+@@ -212,6 +272,16 @@ class CMA:
+         self._funhist_term = 10 + math.ceil(30 * n_dim / population_size)
+         self._funhist_values = np.empty(self._funhist_term * 2)
+ 
++        # PhaseWall soft radial damping
++        if phasewall_strength is not None:
++            self._phasewall_strength: Optional[float] = float(
++                np.clip(phasewall_strength, 0.0, 1.0)
++            )
++            self._phasewall_r0 = _phase_wall_r0(n_dim)
++        else:
++            self._phasewall_strength = None
++            self._phasewall_r0 = 0.0  # unused
++
+     def __getstate__(self) -> dict[str, Any]:
+         attrs = {}
+         for name in self.__dict__:
+@@ -261,14 +331,31 @@ class CMA:
+         assert bounds is None or _is_valid_bounds(bounds, self._mean), "invalid bounds"
+         self._bounds = bounds
+ 
+-    def ask(self) -> np.ndarray:
+-        """Sample a parameter"""
++    def ask(self) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
++        """Sample a parameter.
++
++        When *phasewall_strength* is ``None`` (the default), a single
++        parameter vector is returned (backward-compatible).
++
++        When *phasewall_strength* is set, a tuple
++        ``(x_for_eval, x_for_tell)`` is returned where *x_for_eval*
++        has soft radial damping applied in whitened z-space and
++        *x_for_tell* is the original undamped sample that must be
++        passed back to :meth:`tell`.
++        """
++        pw = self._phasewall_strength is not None
+         for i in range(self._n_max_resampling):
+-            x = self._sample_solution()
++            x, z = self._sample_solution_with_z()
+             if self._is_feasible(x):
++                if pw:
++                    x_eval = self._apply_phasewall(z)
++                    return x_eval, x
+                 return x
+-        x = self._sample_solution()
++        x, z = self._sample_solution_with_z()
+         x = self._repair_infeasible_params(x)
++        if pw:
++            x_eval = self._apply_phasewall(z)
++            return x_eval, x
+         return x
+ 
+     def _eigen_decomposition(self) -> tuple[np.ndarray, np.ndarray]:
+@@ -290,6 +377,24 @@ class CMA:
+         x = self._mean + self._sigma * y  # ~ N(m, σ^2 C)
+         return x
+ 
++    def _sample_solution_with_z(self) -> tuple[np.ndarray, np.ndarray]:
++        """Like :meth:`_sample_solution` but also returns the whitened z."""
++        B, D = self._eigen_decomposition()
++        z = self._rng.randn(self._n_dim)  # ~ N(0, I)
++        y = cast(np.ndarray, B.dot(np.diag(D))).dot(z)  # ~ N(0, C)
++        x = self._mean + self._sigma * y  # ~ N(m, σ^2 C)
++        return x, z
++
++    def _apply_phasewall(self, z: np.ndarray) -> np.ndarray:
++        """Map a damped z back to x-space."""
++        assert self._phasewall_strength is not None
++        z_damped = apply_phase_wall_z(
++            z, self._phasewall_r0, self._phasewall_strength
++        )
++        B, D = self._eigen_decomposition()
++        y_damped = cast(np.ndarray, B.dot(np.diag(D))).dot(z_damped)
++        return self._mean + self._sigma * y_damped
++
+     def _is_feasible(self, param: np.ndarray) -> bool:
+         if self._bounds is None:
+             return True
+diff --git a/examples/phasewall_benchmark.py b/examples/phasewall_benchmark.py
+new file mode 100644
+index 0000000..043271e
+--- /dev/null
++++ b/examples/phasewall_benchmark.py
+@@ -0,0 +1,216 @@
++#!/usr/bin/env python3
++"""PhaseWall Benchmark – CMA-ES with Soft Radial Damping.
++
++Benchmarks from the PhaseWall Tech Spec v2.1:
++  - 10D/20D noisy Sphere, Rosenbrock, Rastrigin, Ellipsoid (cond=1e6)
++  - 20 independent seeds
++  - Baselines: vanilla, lr_adapt=True, 4×popsize
++  - Metric: median final best value at 1,000 evaluations
++  - Reports ratio vs vanilla + Wilcoxon p-value
++
++Usage:
++    python examples/phasewall_benchmark.py --output results.csv
++"""
++from __future__ import annotations
++
++import argparse
++import csv
++import math
++import sys
++import time
++from typing import Callable
++
++import numpy as np
++from scipy import stats
++
++from cmaes import CMA
++
++
++# ── Objective functions (noisy) ──────────────────────────────────────
++def noisy_sphere(x: np.ndarray) -> float:
++    return float(np.sum(x**2)) + np.random.randn() * 0.1
++
++
++def noisy_rosenbrock(x: np.ndarray) -> float:
++    val = sum(
++        100.0 * (x[i + 1] - x[i] ** 2) ** 2 + (1 - x[i]) ** 2
++        for i in range(len(x) - 1)
++    )
++    return float(val) + np.random.randn() * 0.1
++
++
++def noisy_rastrigin(x: np.ndarray) -> float:
++    d = len(x)
++    val = 10.0 * d + sum(x[i] ** 2 - 10.0 * np.cos(2.0 * np.pi * x[i]) for i in range(d))
++    return float(val) + np.random.randn() * 0.1
++
++
++def noisy_ellipsoid(x: np.ndarray) -> float:
++    d = len(x)
++    val = sum(
++        (1e6 ** (i / max(d - 1, 1))) * x[i] ** 2 for i in range(d)
++    )
++    return float(val) + np.random.randn() * 0.1
++
++
++FUNCTIONS: dict[str, Callable[[np.ndarray], float]] = {
++    "Sphere": noisy_sphere,
++    "Rosenbrock": noisy_rosenbrock,
++    "Rastrigin": noisy_rastrigin,
++    "Ellipsoid": noisy_ellipsoid,
++}
++
++
++# ── Runner ───────────────────────────────────────────────────────────
++def run_single(
++    func: Callable[[np.ndarray], float],
++    dim: int,
++    seed: int,
++    max_evals: int,
++    method: str,
++) -> float:
++    """Run one CMA-ES trial and return the best fitness found."""
++    np.random.seed(seed * 1000 + dim)  # noise seed
++
++    # Initial mean and sigma
++    mean = np.ones(dim) * 3.0
++    sigma = 2.0
++
++    kw: dict = {"mean": mean, "sigma": sigma, "seed": seed}
++
++    if method == "vanilla":
++        pass
++    elif method == "lr_adapt":
++        kw["lr_adapt"] = True
++    elif method == "4x_popsize":
++        default_pop = 4 + int(3 * math.log(dim))
++        kw["population_size"] = 4 * default_pop
++    elif method == "phasewall_0.4":
++        kw["phasewall_strength"] = 0.4
++    elif method == "phasewall_0.4_lr":
++        kw["phasewall_strength"] = 0.4
++        kw["lr_adapt"] = True
++    else:
++        raise ValueError(f"Unknown method: {method}")
++
++    opt = CMA(**kw)
++    best = float("inf")
++    evals = 0
++
++    while evals < max_evals:
++        solutions = []
++        for _ in range(opt.population_size):
++            result = opt.ask()
++            if isinstance(result, tuple):
++                x_eval, x_tell = result
++            else:
++                x_eval = x_tell = result
++
++            val = func(x_eval)
++            best = min(best, val)
++            solutions.append((x_tell, val))
++            evals += 1
++            if evals >= max_evals:
++                break
++
++        if len(solutions) == opt.population_size:
++            opt.tell(solutions)
++            if opt.should_stop():
++                break
++
++    return best
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="PhaseWall Benchmark")
++    parser.add_argument("--output", default="results.csv", help="Output CSV path")
++    parser.add_argument("--seeds", type=int, default=20, help="Number of seeds")
++    parser.add_argument("--max-evals", type=int, default=1000, help="Eval budget")
++    args = parser.parse_args()
++
++    dims = [10, 20]
++    methods = ["vanilla", "lr_adapt", "4x_popsize", "phasewall_0.4", "phasewall_0.4_lr"]
++    seeds = list(range(args.seeds))
++
++    rows: list[dict] = []
++    all_results: dict[tuple[str, int, str], list[float]] = {}
++
++    total = len(FUNCTIONS) * len(dims) * len(methods) * len(seeds)
++    done = 0
++    t0 = time.time()
++
++    for func_name, func in FUNCTIONS.items():
++        for dim in dims:
++            for method in methods:
++                key = (func_name, dim, method)
++                vals: list[float] = []
++                for seed in seeds:
++                    val = run_single(func, dim, seed, args.max_evals, method)
++                    vals.append(val)
++                    done += 1
++                    if done % 50 == 0:
++                        elapsed = time.time() - t0
++                        print(
++                            f"  [{done}/{total}] {elapsed:.0f}s elapsed",
++                            file=sys.stderr,
++                        )
++                all_results[key] = vals
++
++    # Build results table with ratios and p-values
++    print("\n" + "=" * 90)
++    print(f"{'Function':<14} {'Dim':>4} {'Method':<20} {'Median':>12} {'Ratio':>8} {'p-value':>10}")
++    print("=" * 90)
++
++    with open(args.output, "w", newline="") as f:
++        writer = csv.writer(f)
++        writer.writerow([
++            "function", "dim", "method", "median_best",
++            "mean_best", "std_best", "ratio_vs_vanilla", "wilcoxon_p",
++        ])
++
++        for func_name in FUNCTIONS:
++            for dim in dims:
++                vanilla_key = (func_name, dim, "vanilla")
++                vanilla_vals = all_results[vanilla_key]
++                vanilla_median = float(np.median(vanilla_vals))
++
++                for method in methods:
++                    key = (func_name, dim, method)
++                    vals = all_results[key]
++                    med = float(np.median(vals))
++                    mean = float(np.mean(vals))
++                    std = float(np.std(vals))
++
++                    if vanilla_median != 0:
++                        ratio = med / vanilla_median
++                    else:
++                        ratio = float("nan")
++
++                    if method != "vanilla" and len(vals) > 1:
++                        try:
++                            _, p = stats.wilcoxon(
++                                vanilla_vals, vals, alternative="greater"
++                            )
++                        except Exception:
++                            p = float("nan")
++                    else:
++                        p = float("nan")
++
++                    writer.writerow([
++                        func_name, dim, method,
++                        f"{med:.6g}", f"{mean:.6g}", f"{std:.6g}",
++                        f"{ratio:.4f}", f"{p:.4g}" if not math.isnan(p) else "—",
++                    ])
++
++                    p_str = f"{p:.4f}" if not math.isnan(p) else "—"
++                    print(
++                        f"{func_name:<14} {dim:>4} {method:<20} {med:>12.4f} "
++                        f"{ratio:>8.3f} {p_str:>10}"
++                    )
++
++    print("=" * 90)
++    print(f"\nResults written to {args.output}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/examples/phasewall_plot.py b/examples/phasewall_plot.py
+new file mode 100644
+index 0000000..63c1b3c
+--- /dev/null
++++ b/examples/phasewall_plot.py
+@@ -0,0 +1,114 @@
++#!/usr/bin/env python3
++"""Generate benchmark plots from results.csv."""
++import csv
++import sys
++from collections import defaultdict
++
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++
++
++def main():
++    csv_path = sys.argv[1] if len(sys.argv) > 1 else "results.csv"
++
++    data: dict[str, dict[int, dict[str, float]]] = defaultdict(
++        lambda: defaultdict(dict)
++    )
++    with open(csv_path) as f:
++        reader = csv.DictReader(f)
++        for row in reader:
++            func = row["function"]
++            dim = int(row["dim"])
++            method = row["method"]
++            median_best = float(row["median_best"])
++            data[func][dim][method] = median_best
++
++    functions = list(data.keys())
++    dims = sorted({d for f in data.values() for d in f.keys()})
++
++    # -- Bar chart: median best by method, grouped by (function, dim) --
++    fig, axes = plt.subplots(len(functions), len(dims), figsize=(14, 3.2 * len(functions)),
++                             squeeze=False)
++
++    method_colors = {
++        "vanilla": "#8B8B8B",
++        "lr_adapt": "#5DADE2",
++        "4x_popsize": "#F4D03F",
++        "phasewall_0.4": "#2ECC71",
++        "phasewall_0.4_lr": "#1ABC9C",
++    }
++    method_labels = {
++        "vanilla": "Vanilla",
++        "lr_adapt": "LR-Adapt",
++        "4x_popsize": "4× popsize",
++        "phasewall_0.4": "PhaseWall 0.4",
++        "phasewall_0.4_lr": "PW 0.4 + LR",
++    }
++
++    for i, func in enumerate(functions):
++        for j, dim in enumerate(dims):
++            ax = axes[i][j]
++            methods = list(data[func][dim].keys())
++            vals = [data[func][dim][m] for m in methods]
++            labels = [method_labels.get(m, m) for m in methods]
++            colors = [method_colors.get(m, "#999") for m in methods]
++
++            bars = ax.bar(range(len(methods)), vals, color=colors, edgecolor="white", linewidth=0.5)
++            ax.set_xticks(range(len(methods)))
++            ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
++            ax.set_title(f"{func} {dim}D", fontsize=10, fontweight="bold")
++            ax.set_ylabel("Median best fitness", fontsize=8)
++            ax.tick_params(axis="y", labelsize=7)
++
++            # Highlight best
++            best_idx = int(np.argmin(vals))
++            bars[best_idx].set_edgecolor("#E74C3C")
++            bars[best_idx].set_linewidth(2)
++
++    plt.tight_layout()
++    plt.savefig("benchmark_bars.png", dpi=150, bbox_inches="tight")
++    print("Saved benchmark_bars.png")
++
++    # -- Ratio chart: ratio vs vanilla --
++    fig2, axes2 = plt.subplots(1, len(dims), figsize=(12, 5), squeeze=False)
++    compare_methods = ["lr_adapt", "4x_popsize", "phasewall_0.4", "phasewall_0.4_lr"]
++
++    for j, dim in enumerate(dims):
++        ax = axes2[0][j]
++        x = np.arange(len(functions))
++        width = 0.18
++
++        for k, method in enumerate(compare_methods):
++            ratios = []
++            for func in functions:
++                vanilla_val = data[func][dim]["vanilla"]
++                method_val = data[func][dim].get(method, vanilla_val)
++                if vanilla_val != 0:
++                    ratios.append(method_val / vanilla_val)
++                else:
++                    ratios.append(1.0)
++
++            offset = (k - len(compare_methods) / 2 + 0.5) * width
++            color = method_colors.get(method, "#999")
++            label = method_labels.get(method, method)
++            bars = ax.bar(x + offset, ratios, width, color=color, label=label,
++                          edgecolor="white", linewidth=0.5)
++
++        ax.axhline(y=1.0, color="red", linestyle="--", linewidth=0.8, alpha=0.7)
++        ax.set_xticks(x)
++        ax.set_xticklabels(functions, fontsize=9)
++        ax.set_ylabel("Ratio vs Vanilla (lower = better)", fontsize=9)
++        ax.set_title(f"{dim}D — Ratio vs Vanilla", fontsize=11, fontweight="bold")
++        ax.set_yscale("log")
++        ax.legend(fontsize=7, loc="upper left")
++        ax.tick_params(axis="both", labelsize=8)
++
++    plt.tight_layout()
++    plt.savefig("benchmark_ratios.png", dpi=150, bbox_inches="tight")
++    print("Saved benchmark_ratios.png")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results.csv b/results.csv
+new file mode 100644
+index 0000000..68564ce
+--- /dev/null
++++ b/results.csv
+@@ -0,0 +1,41 @@
++function,dim,method,median_best,mean_best,std_best,ratio_vs_vanilla,wilcoxon_p
++Sphere,10,vanilla,-0.213343,-0.218995,0.0421693,1.0000,—
++Sphere,10,lr_adapt,0.411906,0.682881,1.04386,-1.9307,1
++Sphere,10,4x_popsize,0.227645,0.188494,0.148149,-1.0670,1
++Sphere,10,phasewall_0.4,-0.192478,-0.199726,0.0492734,0.9022,0.9836
++Sphere,10,phasewall_0.4_lr,0.172787,0.369967,0.449524,-0.8099,1
++Sphere,20,vanilla,-0.0912914,-0.0750572,0.0545365,1.0000,—
++Sphere,20,lr_adapt,32.6558,34.2676,12.8103,-357.7098,1
++Sphere,20,4x_popsize,10.917,12.2661,4.12498,-119.5838,1
++Sphere,20,phasewall_0.4,-0.065567,-0.0671724,0.0536551,0.7182,0.7625
++Sphere,20,phasewall_0.4_lr,33.6134,39.0671,20.0261,-368.1989,1
++Rosenbrock,10,vanilla,8.52473,27.5335,36.022,1.0000,—
++Rosenbrock,10,lr_adapt,211.386,325.623,309.698,24.7967,1
++Rosenbrock,10,4x_popsize,54.9488,60.894,32.6297,6.4458,0.9992
++Rosenbrock,10,phasewall_0.4,8.47476,34.7016,65.6633,0.9941,0.5364
++Rosenbrock,10,phasewall_0.4_lr,286.114,609.311,777.982,33.5628,1
++Rosenbrock,20,vanilla,91.9346,145.454,163.738,1.0000,—
++Rosenbrock,20,lr_adapt,22165.7,29558.7,22948.5,241.1030,1
++Rosenbrock,20,4x_popsize,2420.22,2606.06,1159.95,26.3255,1
++Rosenbrock,20,phasewall_0.4,32.4427,82.4785,96.414,0.3529,0.01198
++Rosenbrock,20,phasewall_0.4_lr,22881.5,27829.8,19250,248.8894,1
++Rastrigin,10,vanilla,22.7768,28.3043,13.9834,1.0000,—
++Rastrigin,10,lr_adapt,59.4463,60.4043,7.98996,2.6099,1
++Rastrigin,10,4x_popsize,53.2596,53.0075,6.57002,2.3383,1
++Rastrigin,10,phasewall_0.4,35.7764,34.5677,12.8469,1.5707,0.8058
++Rastrigin,10,phasewall_0.4_lr,61.4945,58.3976,9.76319,2.6999,1
++Rastrigin,20,vanilla,144.335,142.221,11.0712,1.0000,—
++Rastrigin,20,lr_adapt,203.36,211.187,36.7073,1.4089,1
++Rastrigin,20,4x_popsize,160.264,157.724,10.7452,1.1104,1
++Rastrigin,20,phasewall_0.4,141.758,141.392,12.8165,0.9821,0.3781
++Rastrigin,20,phasewall_0.4_lr,208.922,209.082,29.6379,1.4475,1
++Ellipsoid,10,vanilla,1466.62,2187.11,1930.79,1.0000,—
++Ellipsoid,10,lr_adapt,151142,179258,110535,103.0547,1
++Ellipsoid,10,4x_popsize,9596.94,11134.8,7105.39,6.5436,1
++Ellipsoid,10,phasewall_0.4,1788.41,2549.72,2172.62,1.2194,0.7021
++Ellipsoid,10,phasewall_0.4_lr,201104,288544,198154,137.1204,1
++Ellipsoid,20,vanilla,63294.2,108820,139725,1.0000,—
++Ellipsoid,20,lr_adapt,1.92672e+06,1.86998e+06,648974,30.4408,1
++Ellipsoid,20,4x_popsize,349398,358296,128351,5.5202,0.9999
++Ellipsoid,20,phasewall_0.4,101988,103400,66977.9,1.6113,0.8847
++Ellipsoid,20,phasewall_0.4_lr,1.59202e+06,1.69101e+06,566363,25.1527,1
+diff --git a/tests/test_phasewall.py b/tests/test_phasewall.py
+new file mode 100644
+index 0000000..c2baf3f
+--- /dev/null
++++ b/tests/test_phasewall.py
+@@ -0,0 +1,213 @@
++"""Tests for PhaseWall soft radial damping in CMA-ES."""
++from __future__ import annotations
++
++import numpy as np
++from numpy.testing import assert_allclose, assert_array_equal
++from unittest import TestCase
++
++from cmaes import CMA
++from cmaes._cma import apply_phase_wall_z, _phase_wall_r0
++
++
++class TestApplyPhaseWallZ(TestCase):
++    """Unit tests for the standalone damping function."""
++
++    def test_inside_radius_unchanged(self) -> None:
++        """Samples inside r0 must not be modified."""
++        rng = np.random.RandomState(0)
++        z = rng.randn(20, 10) * 0.1  # very small norms
++        r0 = _phase_wall_r0(10)
++        z_out = apply_phase_wall_z(z, r0, strength=1.0)
++        assert_array_equal(z, z_out)
++
++    def test_returns_copy(self) -> None:
++        """Output must be a copy, not a view of the input."""
++        z = np.array([[0.0, 0.0, 5.0]])
++        r0 = 1.0
++        z_out = apply_phase_wall_z(z, r0, strength=0.5)
++        self.assertFalse(np.shares_memory(z, z_out))
++
++    def test_direction_preserved(self) -> None:
++        """Damped vectors must point in the same direction."""
++        rng = np.random.RandomState(1)
++        z = rng.randn(50, 5) * 3  # some will be outside
++        r0 = _phase_wall_r0(5)
++        z_out = apply_phase_wall_z(z, r0, strength=0.6)
++        for i in range(len(z)):
++            if np.linalg.norm(z[i]) > 1e-8:
++                cos_sim = np.dot(z[i], z_out[i]) / (
++                    np.linalg.norm(z[i]) * np.linalg.norm(z_out[i]) + 1e-30
++                )
++                self.assertAlmostEqual(cos_sim, 1.0, places=10)
++
++    def test_norms_reduced_or_equal(self) -> None:
++        """Damped norms must be <= original norms."""
++        rng = np.random.RandomState(2)
++        z = rng.randn(100, 10)
++        r0 = _phase_wall_r0(10)
++        z_out = apply_phase_wall_z(z, r0, strength=0.4)
++        orig_norms = np.linalg.norm(z, axis=1)
++        new_norms = np.linalg.norm(z_out, axis=1)
++        self.assertTrue(np.all(new_norms <= orig_norms + 1e-12))
++
++    def test_strength_zero_is_identity(self) -> None:
++        """strength=0 must be an identity transform."""
++        rng = np.random.RandomState(3)
++        z = rng.randn(20, 8)
++        r0 = _phase_wall_r0(8)
++        z_out = apply_phase_wall_z(z, r0, strength=0.0)
++        assert_allclose(z, z_out, atol=1e-15)
++
++    def test_strength_one_projects_to_r0(self) -> None:
++        """strength=1 should project outside points onto the sphere."""
++        rng = np.random.RandomState(4)
++        z = rng.randn(50, 5) * 5  # mostly outside
++        r0 = _phase_wall_r0(5)
++        z_out = apply_phase_wall_z(z, r0, strength=1.0)
++        norms = np.linalg.norm(z_out, axis=1)
++        orig_norms = np.linalg.norm(z, axis=1)
++        for i in range(len(z)):
++            if orig_norms[i] > r0:
++                self.assertAlmostEqual(norms[i], r0, places=10)
++            else:
++                self.assertAlmostEqual(norms[i], orig_norms[i], places=10)
++
++    def test_strength_clamped(self) -> None:
++        """Strength values outside [0, 1] should be clamped."""
++        z = np.array([[0.0, 0.0, 5.0]])
++        r0 = 1.0
++        z_neg = apply_phase_wall_z(z, r0, strength=-0.5)
++        z_zero = apply_phase_wall_z(z, r0, strength=0.0)
++        assert_allclose(z_neg, z_zero)
++
++        z_high = apply_phase_wall_z(z, r0, strength=2.0)
++        z_one = apply_phase_wall_z(z, r0, strength=1.0)
++        assert_allclose(z_high, z_one)
++
++    def test_1d_input(self) -> None:
++        """A single 1-D vector should be handled correctly."""
++        z = np.array([0.0, 0.0, 5.0])
++        r0 = 1.0
++        z_out = apply_phase_wall_z(z, r0, strength=0.5)
++        self.assertEqual(z_out.ndim, 1)
++        self.assertEqual(z_out.shape, (3,))
++        self.assertLess(np.linalg.norm(z_out), np.linalg.norm(z))
++
++
++class TestPhaseWallR0(TestCase):
++    """Verify r0 approximation accuracy."""
++
++    def test_known_values(self) -> None:
++        """Check against table in spec."""
++        self.assertAlmostEqual(_phase_wall_r0(2), 1.1547, places=3)
++        self.assertAlmostEqual(_phase_wall_r0(10), 3.0551, places=3)
++        self.assertAlmostEqual(_phase_wall_r0(20), 4.3970, places=3)
++
++    def test_monotonically_increasing(self) -> None:
++        vals = [_phase_wall_r0(d) for d in range(2, 101)]
++        for i in range(1, len(vals)):
++            self.assertGreater(vals[i], vals[i - 1])
++
++
++class TestCMAPhaseWall(TestCase):
++    """Integration tests for CMA with phasewall_strength."""
++
++    def test_backward_compatible_ask(self) -> None:
++        """Without phasewall, ask() returns a plain ndarray."""
++        opt = CMA(mean=np.zeros(5), sigma=1.0, seed=0)
++        result = opt.ask()
++        self.assertIsInstance(result, np.ndarray)
++        assert isinstance(result, np.ndarray)  # narrow type for mypy
++        self.assertEqual(result.ndim, 1)
++
++    def test_phasewall_returns_tuple(self) -> None:
++        """With phasewall, ask() returns (x_eval, x_tell) tuple."""
++        opt = CMA(mean=np.zeros(5), sigma=1.0, seed=0, phasewall_strength=0.4)
++        result = opt.ask()
++        self.assertIsInstance(result, tuple)
++        x_eval, x_tell = result
++        self.assertEqual(x_eval.shape, (5,))
++        self.assertEqual(x_tell.shape, (5,))
++
++    def test_bitwise_identical_when_disabled(self) -> None:
++        """phasewall_strength=None must produce bitwise-identical samples."""
++        opt_a = CMA(mean=np.zeros(10), sigma=1.0, seed=42)
++        opt_b = CMA(mean=np.zeros(10), sigma=1.0, seed=42, phasewall_strength=None)
++
++        for _ in range(20):
++            xa = opt_a.ask()
++            xb = opt_b.ask()
++            assert_array_equal(xa, xb)
++
++    def test_bitwise_identical_with_strength_zero(self) -> None:
++        """strength=0 must yield identical eval and tell vectors."""
++        opt_a = CMA(mean=np.zeros(10), sigma=1.0, seed=42)
++        opt_b = CMA(mean=np.zeros(10), sigma=1.0, seed=42, phasewall_strength=0.0)
++
++        for _ in range(20):
++            xa = opt_a.ask()
++            xb_eval, xb_tell = opt_b.ask()
++            assert_array_equal(xa, xb_tell)
++            assert_allclose(xa, xb_eval, atol=1e-14)
++
++    def test_no_nans_100d(self) -> None:
++        """No NaN/crash up to 100 dimensions."""
++        def sphere(x: np.ndarray) -> float:
++            return float(np.sum(x ** 2))
++
++        opt = CMA(mean=np.zeros(100), sigma=1.0, seed=0, phasewall_strength=0.4)
++        for _ in range(10):
++            solutions = []
++            for _ in range(opt.population_size):
++                x_eval, x_tell = opt.ask()
++                self.assertFalse(np.any(np.isnan(x_eval)))
++                self.assertFalse(np.any(np.isnan(x_tell)))
++                solutions.append((x_tell, sphere(x_eval)))
++            opt.tell(solutions)
++
++    def test_convergence_sphere(self) -> None:
++        """Phasewall CMA should converge on a simple sphere function."""
++        def sphere(x: np.ndarray) -> float:
++            return float(np.sum(x ** 2))
++
++        opt = CMA(
++            mean=np.ones(10) * 3.0,
++            sigma=2.0,
++            seed=0,
++            phasewall_strength=0.4,
++        )
++        for _ in range(100):
++            solutions = []
++            for _ in range(opt.population_size):
++                x_eval, x_tell = opt.ask()
++                solutions.append((x_tell, sphere(x_eval)))
++            opt.tell(solutions)
++            if opt.should_stop():
++                break
++
++        self.assertLess(np.linalg.norm(opt.mean), 1.0)
++
++    def test_tell_with_x_for_tell(self) -> None:
++        """Verify that tell() receives the undamped x_for_tell."""
++        opt = CMA(mean=np.zeros(5), sigma=1.0, seed=0, phasewall_strength=0.8)
++        solutions = []
++        for _ in range(opt.population_size):
++            x_eval, x_tell = opt.ask()
++            # x_tell should be the raw sample
++            solutions.append((x_tell, float(np.sum(x_eval ** 2))))
++        # Should not raise
++        opt.tell(solutions)
++
++    def test_pickle_roundtrip(self) -> None:
++        """CMA with phasewall should survive pickle."""
++        import pickle
++
++        opt = CMA(mean=np.zeros(5), sigma=1.0, seed=0, phasewall_strength=0.4)
++        for _ in range(5):
++            x_eval, x_tell = opt.ask()
++        data = pickle.dumps(opt)
++        opt2 = pickle.loads(data)
++
++        # Should still work after unpickling
++        result = opt2.ask()
++        self.assertIsInstance(result, tuple)
+diff --git a/optuna/samplers/__init__.py b/optuna/samplers/__init__.py
+index c2713f0..1a92854 100644
+--- a/optuna/samplers/__init__.py
++++ b/optuna/samplers/__init__.py
+@@ -2,6 +2,7 @@ from optuna.samplers import nsgaii
+ from optuna.samplers._base import BaseSampler
+ from optuna.samplers._brute_force import BruteForceSampler
+ from optuna.samplers._cmaes import CmaEsSampler
++from optuna.samplers._phasewall_cmaes import PhaseWallCmaEsSampler
+ from optuna.samplers._ga import BaseGASampler
+ from optuna.samplers._gp.sampler import GPSampler
+ from optuna.samplers._grid import GridSampler
+@@ -18,6 +19,7 @@ __all__ = [
+     "BaseGASampler",
+     "BruteForceSampler",
+     "CmaEsSampler",
++    "PhaseWallCmaEsSampler",
+     "GridSampler",
+     "NSGAIISampler",
+     "NSGAIIISampler",
+diff --git a/optuna/samplers/_phasewall_cmaes.py b/optuna/samplers/_phasewall_cmaes.py
+new file mode 100644
+index 0000000..95ebff3
+--- /dev/null
++++ b/optuna/samplers/_phasewall_cmaes.py
+@@ -0,0 +1,229 @@
++"""PhaseWall CMA-ES Sampler – fallback wrapper for Optuna.
++
++When the ``cmaes`` package ships ``phasewall_strength`` natively (primary
++path), this module handles the tuple return from ``ask()``.  It also
++provides a pure-Optuna fallback for older ``cmaes`` versions.
++"""
++from __future__ import annotations
++
++import math
++import pickle
++from collections.abc import Sequence
++from typing import Any
++from typing import TYPE_CHECKING
++
++import numpy as np
++
++import optuna
++from optuna._experimental import warn_experimental_argument
++from optuna._imports import _LazyImport
++from optuna._transform import _SearchSpaceTransform
++from optuna.distributions import BaseDistribution
++from optuna.distributions import FloatDistribution
++from optuna.distributions import IntDistribution
++from optuna.samplers._cmaes import CmaEsSampler
++from optuna.study._study_direction import StudyDirection
++from optuna.trial import FrozenTrial
++from optuna.trial import TrialState
++
++if TYPE_CHECKING:
++    import cmaes as _cmaes_mod
++else:
++    _cmaes_mod = _LazyImport("cmaes")
++
++
++def _apply_phase_wall_z_standalone(
++    z: np.ndarray, r0: float, strength: float
++) -> np.ndarray:
++    """Standalone copy of apply_phase_wall_z for the fallback path."""
++    strength = float(np.clip(strength, 0.0, 1.0))
++    z = z.copy()
++    norm = float(np.linalg.norm(z))
++    if norm > r0:
++        scale = 1.0 - strength * (1.0 - r0 / norm)
++        scale = max(0.0, min(1.0, scale))
++        z *= scale
++    return z
++
++
++class PhaseWallCmaEsSampler(CmaEsSampler):
++    """``CmaEsSampler`` variant with soft radial damping (PhaseWall).
++
++    Inherits all behaviour of :class:`~optuna.samplers.CmaEsSampler`.
++    When *phasewall_strength* is not ``None`` the sampler applies
++    ``apply_phase_wall_z`` in whitened z-space so that the evaluated
++    point is damped while the original sample is stored for the CMA-ES
++    ``tell()`` step.
++
++    Args:
++        phasewall_strength:
++            Damping fraction in ``[0.0, 1.0]``.  ``None`` disables
++            damping entirely (default).
++        All other arguments are forwarded to ``CmaEsSampler``.
++    """
++
++    def __init__(
++        self,
++        *,
++        phasewall_strength: float | None = None,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(**kwargs)
++        if phasewall_strength is not None:
++            warn_experimental_argument("phasewall_strength")
++        self._phasewall_strength = phasewall_strength
++
++    # ------------------------------------------------------------------
++    # _init_optimizer – inject phasewall_strength when cmaes supports it
++    # ------------------------------------------------------------------
++    def _init_optimizer(self, trans: Any, direction: Any) -> Any:
++        """Override to inject phasewall_strength into cmaes.CMA."""
++        if self._phasewall_strength is not None and self._has_native_phasewall():
++            # Build CMA with phasewall_strength natively
++            return self._init_optimizer_native(trans, direction)
++        return super()._init_optimizer(trans, direction)
++
++    def _has_native_phasewall(self) -> bool:
++        import inspect
++        return "phasewall_strength" in inspect.signature(
++            _cmaes_mod.CMA.__init__
++        ).parameters
++
++    def _init_optimizer_native(self, trans: Any, direction: Any) -> Any:
++        """Create a CMA optimizer with native phasewall_strength."""
++        lower_bounds = trans.bounds[:, 0]
++        upper_bounds = trans.bounds[:, 1]
++        n_dimension = len(trans.bounds)
++
++        if self._x0 is None:
++            mean = lower_bounds + (upper_bounds - lower_bounds) / 2
++        else:
++            mean = trans.transform(self._x0)
++
++        if self._sigma0 is None:
++            sigma0 = np.min((upper_bounds - lower_bounds) / 6)
++        else:
++            sigma0 = self._sigma0
++
++        sigma0 = max(sigma0, 1e-10)
++
++        return _cmaes_mod.CMA(
++            mean=mean,
++            sigma=sigma0,
++            bounds=trans.bounds,
++            seed=self._cma_rng.rng.randint(1, 2**31 - 2),
++            n_max_resampling=10 * n_dimension,
++            population_size=self._popsize,
++            lr_adapt=self._lr_adapt,
++            phasewall_strength=self._phasewall_strength,
++        )
++
++    # ------------------------------------------------------------------
++    # sample_relative – handle both native tuple and fallback paths
++    # ------------------------------------------------------------------
++    def sample_relative(
++        self,
++        study: optuna.Study,
++        trial: FrozenTrial,
++        search_space: dict[str, BaseDistribution],
++    ) -> dict[str, Any]:
++        if self._phasewall_strength is None:
++            return super().sample_relative(study, trial, search_space)
++
++        # PhaseWall is active – we must handle ask() returning a tuple
++        # or do the damping ourselves (fallback).
++        self._raise_error_if_multi_objective(study)
++
++        if len(search_space) == 0:
++            return {}
++
++        completed_trials = self._get_trials(study)
++        if len(completed_trials) < self._n_startup_trials:
++            return {}
++
++        trans = _SearchSpaceTransform(
++            search_space, transform_step=not self._with_margin, transform_0_1=True
++        )
++
++        optimizer = self._restore_optimizer(completed_trials)
++        if optimizer is None:
++            optimizer = self._init_optimizer(trans, study.direction)
++
++        if optimizer.dim != len(trans.bounds):
++            return {}
++
++        solution_trials = self._get_solution_trials(
++            completed_trials, optimizer.generation
++        )
++
++        if len(solution_trials) >= optimizer.population_size:
++            solutions: list[tuple[np.ndarray, float]] = []
++            for t in solution_trials[: optimizer.population_size]:
++                assert t.value is not None
++                if "x_for_tell" in t.system_attrs:
++                    x = np.array(t.system_attrs["x_for_tell"])
++                elif isinstance(optimizer, _cmaes_mod.CMAwM):
++                    x = np.array(t.system_attrs["x_for_tell"])
++                else:
++                    x = trans.transform(t.params)
++                y = (
++                    t.value
++                    if study.direction == StudyDirection.MINIMIZE
++                    else -t.value
++                )
++                solutions.append((x, y))
++
++            optimizer.tell(solutions)
++
++            optimizer_str = pickle.dumps(optimizer).hex()
++            optimizer_attrs = self._split_optimizer_str(optimizer_str)
++            for key in optimizer_attrs:
++                study._storage.set_trial_system_attr(
++                    trial._trial_id, key, optimizer_attrs[key]
++                )
++
++        seed = self._cma_rng.rng.randint(1, 2**16) + trial.number
++        optimizer._rng.seed(seed)
++
++        native = self._has_native_phasewall() and hasattr(
++            optimizer, "_phasewall_strength"
++        )
++
++        if native:
++            # ask() returns (x_eval, x_tell)
++            result = optimizer.ask()
++            if isinstance(result, tuple):
++                params_eval, params_tell = result
++            else:
++                params_eval = params_tell = result
++            study._storage.set_trial_system_attr(
++                trial._trial_id, "x_for_tell", params_tell.tolist()
++            )
++        else:
++            # Fallback: do damping ourselves
++            params = optimizer.ask()
++            d = len(params)
++            r0 = float(np.sqrt(d - 2.0 / 3.0))
++
++            B, D = optimizer._eigen_decomposition()
++            y = (params - optimizer._mean) / optimizer._sigma
++            z = np.linalg.solve(np.diag(D), B.T @ y)
++
++            z_damped = _apply_phase_wall_z_standalone(
++                z, r0, self._phasewall_strength
++            )
++
++            y_damped = (B @ np.diag(D)) @ z_damped
++            params_eval = optimizer._mean + optimizer._sigma * y_damped
++
++            study._storage.set_trial_system_attr(
++                trial._trial_id, "x_for_tell", params.tolist()
++            )
++
++        generation_attr_key = self._attr_key_generation
++        study._storage.set_trial_system_attr(
++            trial._trial_id, generation_attr_key, optimizer.generation
++        )
++
++        external_values = trans.untransform(params_eval)
++        return external_values
