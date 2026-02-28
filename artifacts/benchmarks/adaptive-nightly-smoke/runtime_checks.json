@@ -1,0 +1,24 @@
+{
+  "checkpoint_resume": {
+    "callback_after_unpickle_is_none": true,
+    "generation_after_resume": 10
+  },
+  "high_dim_stability": {
+    "50D": {
+      "had_nan": false,
+      "min_strength": 0.16000000000000003,
+      "max_strength": 0.6682652144175383,
+      "final_strength": 0.4418891971859667
+    },
+    "100D": {
+      "had_nan": false,
+      "min_strength": 0.06488001819456257,
+      "max_strength": 0.4,
+      "final_strength": 0.21420718863533927
+    }
+  },
+  "bounded_resampling": {
+    "telemetry_ok": true,
+    "final_generation": 10
+  }
+}

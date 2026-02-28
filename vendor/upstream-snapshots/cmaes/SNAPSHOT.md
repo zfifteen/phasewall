@@ -9,8 +9,11 @@
 - `cmaes/__init__.py`
 - `cmaes/_cma.py`
 - `examples/phasewall_benchmark.py`
+- `examples/phasewall_runtime_nightly.py`
+- `examples/adaptive_phasewall_controller.py`
 - `examples/phasewall_plot.py`
 - `tests/test_phasewall.py`
+- `tests/test_phasewall_adaptive.py`
 
 ## Notes
 

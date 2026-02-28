@@ -4,6 +4,7 @@ import math
 import numpy as np
 
 from typing import Any
+from typing import Callable
 from typing import cast
 from typing import Optional
 from typing import Union
@@ -126,6 +127,11 @@ class CMA:
             :meth:`ask` returns ``(x_for_eval, x_for_tell)`` instead of
             a single array, following the same pattern as
             :class:`CMAwM`.  Pass ``x_for_tell`` back to :meth:`tell`.
+
+        phasewall_telemetry_callback:
+            Optional callback receiving per-generation telemetry packet:
+            generation, z norms, outside mask, current phasewall
+            strength, population size, and dimension.
     """
 
     def __init__(
@@ -139,6 +145,7 @@ class CMA:
         cov: Optional[np.ndarray] = None,
         lr_adapt: bool = False,
         phasewall_strength: Optional[float] = None,
+        phasewall_telemetry_callback: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         assert sigma > 0, "sigma must be non-zero positive value"
 
@@ -273,20 +280,24 @@ class CMA:
         self._funhist_values = np.empty(self._funhist_term * 2)
 
         # PhaseWall soft radial damping
+        self._phasewall_r0 = _phase_wall_r0(n_dim)
         if phasewall_strength is not None:
             self._phasewall_strength: Optional[float] = float(
                 np.clip(phasewall_strength, 0.0, 1.0)
             )
-            self._phasewall_r0 = _phase_wall_r0(n_dim)
         else:
             self._phasewall_strength = None
-            self._phasewall_r0 = 0.0  # unused
+
+        self._phasewall_telemetry_callback = phasewall_telemetry_callback
+        self._phasewall_generation_norms: list[float] = []
+        self._phasewall_generation_outside: list[bool] = []
+        self._last_phasewall_telemetry: Optional[dict[str, Any]] = None
 
     def __getstate__(self) -> dict[str, Any]:
         attrs = {}
         for name in self.__dict__:
-            # Remove _rng in pickle serialized object.
-            if name == "_rng":
+            # Remove runtime-only state from pickle serialized object.
+            if name in {"_rng", "_phasewall_telemetry_callback"}:
                 continue
             if name == "_C":
                 sym1d = _compress_symmetric(self._C)
@@ -298,6 +309,13 @@ class CMA:
     def __setstate__(self, state: dict[str, Any]) -> None:
         state["_C"] = _decompress_symmetric(state["_c_1d"])
         del state["_c_1d"]
+        # Runtime callback is intentionally non-serialized.
+        state.setdefault("_phasewall_telemetry_callback", None)
+        state.setdefault("_phasewall_generation_norms", [])
+        state.setdefault("_phasewall_generation_outside", [])
+        state.setdefault("_last_phasewall_telemetry", None)
+        if "_phasewall_r0" not in state and "_n_dim" in state:
+            state["_phasewall_r0"] = _phase_wall_r0(int(state["_n_dim"]))
         self.__dict__.update(state)
         # Set _rng for unpickled object.
         setattr(self, "_rng", np.random.RandomState())
@@ -331,6 +349,24 @@ class CMA:
         assert bounds is None or _is_valid_bounds(bounds, self._mean), "invalid bounds"
         self._bounds = bounds
 
+    def set_phasewall_strength(self, strength: Optional[float]) -> None:
+        """Update PhaseWall damping strength at runtime."""
+        if strength is None:
+            self._phasewall_strength = None
+            return
+        self._phasewall_strength = float(np.clip(strength, 0.0, 1.0))
+        self._phasewall_r0 = _phase_wall_r0(self._n_dim)
+
+    def get_phasewall_strength(self) -> Optional[float]:
+        """Return current PhaseWall damping strength."""
+        return self._phasewall_strength
+
+    def consume_phasewall_generation_telemetry(self) -> Optional[dict[str, Any]]:
+        """Return and clear the latest per-generation PhaseWall telemetry."""
+        data = self._last_phasewall_telemetry
+        self._last_phasewall_telemetry = None
+        return data
+
     def ask(self) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
         """Sample a parameter.
 
@@ -347,16 +383,41 @@ class CMA:
         for i in range(self._n_max_resampling):
             x, z = self._sample_solution_with_z()
             if self._is_feasible(x):
+                self._record_phasewall_sample(z)
                 if pw:
                     x_eval = self._apply_phasewall(z)
                     return x_eval, x
                 return x
         x, z = self._sample_solution_with_z()
         x = self._repair_infeasible_params(x)
+        self._record_phasewall_sample(z)
         if pw:
             x_eval = self._apply_phasewall(z)
             return x_eval, x
         return x
+
+    def _record_phasewall_sample(self, z: np.ndarray) -> None:
+        norm = float(np.linalg.norm(z))
+        outside = bool(norm > self._phasewall_r0)
+        self._phasewall_generation_norms.append(norm)
+        self._phasewall_generation_outside.append(outside)
+        if len(self._phasewall_generation_norms) < self._popsize:
+            return
+
+        packet = {
+            "generation": self._g + 1,
+            "z_norms": np.asarray(self._phasewall_generation_norms, dtype=float),
+            "outside_mask": np.asarray(self._phasewall_generation_outside, dtype=bool),
+            "phasewall_strength": self._phasewall_strength,
+            "population_size": self._popsize,
+            "dim": self._n_dim,
+            "r0": self._phasewall_r0,
+        }
+        self._last_phasewall_telemetry = packet
+        if self._phasewall_telemetry_callback is not None:
+            self._phasewall_telemetry_callback(packet)
+        self._phasewall_generation_norms = []
+        self._phasewall_generation_outside = []
 
     def _eigen_decomposition(self) -> tuple[np.ndarray, np.ndarray]:
         if self._B is not None and self._D is not None:
