@@ -1,80 +1,110 @@
-# Adaptive PhaseWall: Controlling Stable Noise Geography in Gaussian Proposals
-
-Gaussian evolution strategies such as CMA-ES rely on proposals drawn from a multivariate normal distribution whose mean and covariance are adapted during the search. After the initial adaptation phase (typically within the first 10–20 generations), a consistent structural feature emerges in whitened coordinates: the fraction of total fitness-evaluation noise contributed by samples in the outer radial shell becomes nearly constant and remains stable for the remainder of the run.
-
-This “stable noise geography” arises because the standardized proposal vector **z = Σ⁻¹/² (x − μ)** is always distributed as **z ∼ 𝒩(0, I)** regardless of how the covariance Σ continues to adapt. Any radial boundary defined in this frame — for example, the χ_d median **r₀ ≈ √(d − 2/3)** that splits proposal mass exactly 50/50 — therefore partitions noise contributions in a way that is invariant under further linear transformations of the proposal. The resulting outer-zone noise share is a fixed representation artifact of the Gaussian basis itself, analogous to the Gibbs constant in Fourier series.
-
-### PhaseWall: Radial-Aware Damping
-
-PhaseWall applies soft inward scaling to proposals that fall outside the χ-median radius:
-
-`scale = 1 − strength × max(0, 1 − r₀ / ‖z_raw‖)`
-
-where **z_raw** is the undamped standardized proposal. The damping occurs before fitness evaluation, while the ask/tell interface and selection statistics remain unchanged. The original default strength of 0.4 was chosen empirically; it works well whenever noise is disproportionately concentrated in the outer half of the proposal distribution.
-
-### Adaptive PhaseWall v1
-
-Adaptive PhaseWall v1 adds a live controller that adjusts damping strength from the measured outer-zone noise share:
-
-- **Zone definition**: Samples are labeled “outside” if ‖z_raw‖ > r₀.
-- **Noise-share estimation**: Every 5 generations, stratified probes (up to 4 candidates per zone) are re-evaluated 3 extra times. Per-zone variances are weighted by actual generation occupancy to compute the outside-share signal s_t.
-- **Controller**: EMA smoothing of ŝ_t, a near-0.5 taper gate that reduces strength when the split is balanced, and a proportional update law with hard clamps [0.0, 0.8]. Warmup uses fixed strength 0.4 for the first 20 generations.
-
-All objective-dependent probing stays in the caller layer (benchmark harness or Optuna sampler). The core CMA-ES library requires only lightweight telemetry hooks (per-sample ‖z_raw‖ and zone labels) and a runtime setter for `phasewall_strength`.
-
-### Novel Contributions
-
-This work is the first to:
-- Identify and prove the invariance of radial noise fractions under covariance adaptation in Gaussian proposals.
-- Intervene specifically at the theoretical χ-median mass boundary in standardized coordinates.
-- Use the stabilized outer-zone noise share as a first-class online diagnostic and control signal.
-- Ship with a pre-registered falsification test: after generation 20, the outside share must remain within ±0.08 of its median value for at least 80 % of subsequent generations (≥75 % of seeds passing per benchmark).
-
-### Broader Context and Applicability
-
-The same Gaussian proposals appear throughout stochastic optimization — adaptive MCMC, Gaussian policies in reinforcement learning, noisy Bayesian optimization, and industrial black-box problems. The stable noise geography perspective provides a unified way to measure and mitigate tail costs that are otherwise treated as irreducible or random. Adaptive PhaseWall demonstrates how to close the loop: turn the invariant into a measurable signal and use it to dynamically tune proposal behavior when noise regimes shift during a run.
-
-### Implementation and Next Steps
-
-The full specification, telemetry schema, controller pseudocode, unit tests, and benchmark plan are available at:
-
-**https://github.com/zfifteen/phasewall**
-
-Fixed-strength PhaseWall is already usable as a drop-in patch. Adaptive v1 is under active implementation; early benchmark results on noisy Sphere, Rosenbrock, Rastrigin, and high-conditioned Ellipsoid (stationary and mixed noise regimes) will be posted in the coming days.
-
-If you run CMA-ES or similar methods on noisy or non-stationary objectives, the radial noise monitor alone can be valuable for diagnosis. Feedback on observed plateaus, mixed-regime behavior, or integration experience is welcome.
-
 # PhaseWall Deliverable Bundle
 
-This repository is organized as a handoff bundle for the PhaseWall CMA-ES workstream. It separates specs, patches, benchmark evidence, and vendored upstream snapshots.
+This repository is a handoff bundle for the PhaseWall CMA-ES workstream. It includes specs, patches, benchmark evidence, and curated upstream snapshots.
 
-## Read docs
+## Current Status (2026-02-28)
+
+- Adaptive PhaseWall v1 is implemented in the vendored `cmaes` snapshot, including runtime-adjustable strength, per-generation telemetry export, and caller-layer adaptive control.
+- Adaptive benchmarks and runtime hardening outputs are committed under `artifacts/benchmarks/`.
+- Runtime hardening checks in `artifacts/benchmarks/adaptive-nightly-smoke/runtime_checks.json` show pass conditions for checkpoint/resume callback handling, bounded-resampling telemetry stability, and no NaNs in 50D/100D stress checks.
+- Published adaptive reports currently do not satisfy the plateau falsification support rule (`q >= 0.8` with >= 75% seed support). Current report artifacts show support below threshold.
+- Local verification on February 28, 2026: `python3 -m pytest tests/test_phasewall.py tests/test_phasewall_adaptive.py -q` returned `30 passed`.
+
+## What Is Implemented
+
+- `vendor/upstream-snapshots/cmaes/cmaes/_cma.py`
+  - `CMA.set_phasewall_strength(...)`
+  - `CMA.get_phasewall_strength()`
+  - `CMA.consume_phasewall_generation_telemetry()`
+- `vendor/upstream-snapshots/cmaes/examples/adaptive_phasewall_controller.py`
+  - `AdaptivePhaseWallController.on_generation_start(...)`
+  - `AdaptivePhaseWallController.ingest_generation_samples(...)`
+  - `AdaptivePhaseWallController.probe_noise(...)`
+  - `AdaptivePhaseWallController.update_strength()`
+  - `AdaptivePhaseWallController.plateau_metrics()`
+- `vendor/upstream-snapshots/cmaes/examples/phasewall_benchmark.py`
+  - Paired-seed benchmark harness for `vanilla`, `fixed`, and `adaptive` arms.
+  - Writes `run_rows.csv`, `telemetry_rows.csv`, `summary_rows.csv`, `plateau_rows.csv`, and `report.md`.
+- `vendor/upstream-snapshots/cmaes/examples/phasewall_runtime_nightly.py`
+  - Runs full matrix benchmark plus runtime safety checks and writes `runtime_checks.json`.
+
+## How To Run
+
+Run from `vendor/upstream-snapshots/cmaes`.
+
+### Fast runtime test suite
+
+```bash
+python3 -m pytest tests/test_phasewall.py tests/test_phasewall_adaptive.py -q
+```
+
+### Benchmark matrix
+
+```bash
+python3 examples/phasewall_benchmark.py \
+  --output-dir results/adaptive_phasewall_benchmark \
+  --seeds 20 \
+  --max-evals 1000
+```
+
+### Nightly runtime checks (full matrix + runtime safety)
+
+```bash
+python3 examples/phasewall_runtime_nightly.py \
+  --output-dir results/adaptive_phasewall_nightly \
+  --seeds 20 \
+  --max-evals 1000
+```
+
+## Where Results Live
+
+- Canonical benchmark bundle:
+  - `artifacts/benchmarks/canonical-2026-02-28/`
+  - `artifacts/benchmarks/canonical-2026-02-28/metadata.json`
+- Adaptive benchmark sets:
+  - `artifacts/benchmarks/adaptive-v1-2026-02-28/`
+  - `artifacts/benchmarks/adaptive-v1-2026-02-28-runtime-hardened/`
+  - `artifacts/benchmarks/adaptive-smoke/`
+  - `artifacts/benchmarks/adaptive-smoke-quiet/`
+  - `artifacts/benchmarks/adaptive-nightly-smoke/`
+  - `artifacts/benchmarks/adaptive-nightly-smoke/runtime_checks.json`
+- Deliverable package:
+  - `artifacts/packages/phasewall-deliverables-2026-02-28.tar.gz`
+
+## Docs and Specs
 
 - [docs/index.md](docs/index.md)
 - [docs/spec/phasewall-tech-spec-v2.1.md](docs/spec/phasewall-tech-spec-v2.1.md)
 - [docs/spec/adaptive-phasewall-v1.md](docs/spec/adaptive-phasewall-v1.md)
 - [docs/notes/phasewall-developer-note-v2.1.md](docs/notes/phasewall-developer-note-v2.1.md)
+- [docs/notes/adaptive-phasewall-test-strategy.md](docs/notes/adaptive-phasewall-test-strategy.md)
 - [docs/playbooks/phasewall-sandbox-playbook-v2.1.md](docs/playbooks/phasewall-sandbox-playbook-v2.1.md)
 
-## Apply patches
+## Patches and Snapshot Scope
 
-Patch metadata, checksums, and apply order are in [patches/manifest.yaml](patches/manifest.yaml).
-
+- Patch apply metadata: [patches/manifest.yaml](patches/manifest.yaml)
 - Combined patch: [patches/combined/phasewall-all.patch](patches/combined/phasewall-all.patch)
 - Split patches:
   - [patches/cmaes/phasewall-cmaes.patch](patches/cmaes/phasewall-cmaes.patch)
   - [patches/optuna/phasewall-optuna.patch](patches/optuna/phasewall-optuna.patch)
+- Curated snapshot manifests:
+  - [vendor/upstream-snapshots/cmaes/SNAPSHOT.md](vendor/upstream-snapshots/cmaes/SNAPSHOT.md)
+  - [vendor/upstream-snapshots/optuna/SNAPSHOT.md](vendor/upstream-snapshots/optuna/SNAPSHOT.md)
 
-## Inspect benchmark evidence
+## Repository Layout and Validator Caveat
 
-- Canonical benchmark set: `artifacts/benchmarks/canonical-2026-02-28/`
-- Benchmark metadata: `artifacts/benchmarks/canonical-2026-02-28/metadata.json`
-- Deliverable package: `artifacts/packages/phasewall-deliverables-2026-02-28.tar.gz`
+- `docs/`: specs, notes, and playbooks.
+- `patches/`: combined/split patches plus checksum manifest.
+- `artifacts/`: canonical and adaptive benchmark outputs plus packaged deliverable archive.
+- `vendor/upstream-snapshots/`: curated upstream file snapshots for `cmaes` and `optuna`.
+- `tooling/validate_repo_layout.sh`: legacy canonical layout/integrity check.
 
-## Repository layout
+Important caveat: `tooling/validate_repo_layout.sh` is currently tuned for the original canonical bundle assumptions. It does not yet account for the expanded adaptive snapshot layout (for example, added adaptive example/test files) and currently fails on this repository state.
 
-- `docs/` - technical spec, reviewer notes, and execution playbook
-- `patches/` - combined and split patches with checksum manifest
-- `artifacts/` - canonical benchmark outputs and packaged deliverable archive
-- `vendor/upstream-snapshots/` - minimal upstream file snapshots touched by this work
-- `tooling/validate_repo_layout.sh` - layout and integrity validator
+## Background (Brief)
+
+PhaseWall applies radial-aware damping to Gaussian proposals in whitened coordinates using:
+
+`scale = 1 - strength * max(0, 1 - r0 / ||z_raw||)`
+
+where `z_raw` is the undamped standardized proposal and `r0` is the chi-median radius boundary. Adaptive v1 keeps the same ask/tell interface, estimates outer-zone noise share with stratified probes, smooths with EMA, applies a near-0.5 taper gate, and updates `phasewall_strength` online within configured clamps.
